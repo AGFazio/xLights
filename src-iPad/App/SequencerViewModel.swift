@@ -5,18 +5,52 @@ import AudioToolbox
 // XLSequenceDocument is the Objective-C bridge over the C++ render
 // context. It's main-actor-owned for normal mutation but several
 // flows deliberately hand it to background work (`renderAll` runs
-// on a Thread{}, `openPackagedSequence` and `abortRenderAndWait`
+// on a serial setup queue, `openPackagedSequence` and `abortRenderAndWait`
 // dispatch off main, the stem-separation pipeline does CoreML on a
 // utility queue). The bridge serialises that access internally —
 // this conformance is the type-system promise that mirrors the
 // runtime contract so Swift 6 stops flagging the captures.
 extension XLSequenceDocument: @retroactive @unchecked Sendable {}
 
+/// One full render's setup on `renderSetupQueue`. The main actor cancels it;
+/// the setup queue reads it, so its state is behind a lock.
+private final class RenderSetupToken: @unchecked Sendable {
+    private enum Phase { case queued, settingUp, finished }
+    private let lock = NSLock()
+    private var phase = Phase.queued
+    private var cancelled = false
+
+    func cancel() { lock.withLock { cancelled = true } }
+
+    /// Not started yet: a request made now would see everything this setup sees.
+    var isQueued: Bool { lock.withLock { phase == .queued && !cancelled } }
+    /// Queued or still being set up.
+    var isPending: Bool { lock.withLock { phase != .finished && !cancelled } }
+
+    /// On the setup queue, before `renderAll()`. False if it was cancelled first.
+    func begin() -> Bool {
+        lock.withLock {
+            phase = .settingUp
+            return !cancelled
+        }
+    }
+
+    /// On the setup queue, after `renderAll()`. True if it was cancelled
+    /// meanwhile; the canceller's abort may have run before the pass existed.
+    func finish() -> Bool {
+        lock.withLock {
+            phase = .finished
+            return cancelled
+        }
+    }
+}
+
 @Observable @MainActor
 class SequencerViewModel {
     var document = XLSequenceDocument()
     /// Live collaboration (Collaboration.swift).
     var collab = CollabState()
+    var automation = AutomationState()
     @ObservationIgnored var collabVisibleRange: (Int, Int) = (-1, -1)
     @ObservationIgnored var collabPresencePending = false
     @ObservationIgnored var collabLayoutSelectionPending = false
@@ -46,7 +80,9 @@ class SequencerViewModel {
     /// off the main queue. UI shells can show a progress overlay
     /// on this; extraction of a multi-MB package with embedded
     /// media takes long enough (seconds) to warrant a spinner.
-    var isExtractingPackage = false
+    var isExtractingPackage = false {
+        didSet { if oldValue && !isExtractingPackage { runPendingLoadIfIdle() } }
+    }
     /// For iOS packages opened from iCloud Drive / external Files
     /// providers: the original URL the user tapped. We copy the
     /// package into the app sandbox before extract (path-based ops
@@ -139,7 +175,15 @@ class SequencerViewModel {
     /// `LoadViewObjects`. We serialize at the VM layer: a second request
     /// while a load is in flight is coalesced into `pendingLoadRequest`
     /// (latest wins) and fired when the current load terminates.
-    @ObservationIgnored private(set) var loadInFlight = false
+    private(set) var loadInFlight = false
+    /// Until the launch restore has started, a configured folder counts as loading.
+    private var didTryRestore = false
+    /// A load stopped to ask the user to re-grant access to its folders; it
+    /// resumes once the re-prompt queue drains.
+    private var awaitingShowFolderAccess = false
+    var isLoadingFirstShowFolder: Bool {
+        loadInFlight || awaitingShowFolderAccess || (!didTryRestore && FolderConfig.showFolder != nil)
+    }
 
     /// Non-nil while a show folder is loaded *temporarily* — i.e. via
     /// "Switch Temporarily", which loads a folder without persisting it
@@ -159,7 +203,38 @@ class SequencerViewModel {
     /// task in flight. Blocks re-entrant opens (e.g. a stray double-tap or
     /// a URL-handler racing the row tap) until the current open finishes
     /// and `applyOpenResult` has applied state on the main actor.
-    @ObservationIgnored private(set) var openInFlight = false
+    private(set) var openInFlight = false {
+        didSet { if oldValue && !openInFlight { runPendingLoadIfIdle() } }
+    }
+
+    /// A load, open, create, close or package extract is using the document.
+    var isBusyLoading: Bool {
+        loadInFlight || openInFlight || isExtractingPackage || loadingMessage != nil
+    }
+
+    /// What `LoadingOverlay` shows over the main screen. Loads and opens run
+    /// off the main actor, so without it nothing changes after a tap.
+    var loadingMessage: String? {
+        if let path = openingPath ?? preparingPath {
+            let name = ((path as NSString).lastPathComponent as NSString).deletingPathExtension
+            return "Opening \u{201C}\(name)\u{201D}…"
+        }
+        if isExtractingPackage { return "Opening package…" }
+        if isClosingSequence { return "Closing sequence…" }
+        // The first load has its own message, in ShowFolderSetupView.
+        if (loadInFlight || awaitingShowFolderAccess) && isShowFolderLoaded { return "Loading show folder…" }
+        return nil
+    }
+    /// The sequence being checked or downloaded before it is opened.
+    private(set) var preparingPath: String?
+    /// The sequence `performOpenSequence` is opening.
+    private var openingPath: String?
+    private var isClosingSequence = false
+
+    func prepareToOpen(_ path: String) { preparingPath = path }
+    func endPreparing(_ path: String) {
+        if preparingPath == path { preparingPath = nil }
+    }
 
     /// Post-load "missing model" reconciliation prompt. Populated by
     /// `performOpenSequence` after a successful open whenever the
@@ -407,6 +482,7 @@ class SequencerViewModel {
     /// layout session), empty when it can.
     var layoutSaveRefusal = ""
     @ObservationIgnored private var layoutLockObserver: NSObjectProtocol?
+    @ObservationIgnored private var sequenceSettingsObserver: NSObjectProtocol?
 
     // Rendering (background)
     var isRendering = false
@@ -424,6 +500,16 @@ class SequencerViewModel {
     /// the render finishes instead of the user having to scroll or
     /// zoom to force a redraw.
     var renderedBackgroundsRevision: Int = 0
+    /// Bumped once a second while a full render runs, so the previews show
+    /// the frames as they fill in.
+    private(set) var renderingPreviewRevision: Int = 0
+    /// The latest full render's setup. Replaced when another full render is
+    /// requested and cancelled when the render is cancelled, so a pass that
+    /// was still being set up doesn't start polling (or rendering) afterwards.
+    @ObservationIgnored private var renderSetupToken: RenderSetupToken?
+    /// Serial, so a render requested while another is still being set up waits
+    /// for it and replaces it, instead of being refused by the model gate.
+    private static let renderSetupQueue = DispatchQueue(label: "org.xlights.render-setup", qos: .userInitiated)
     /// Coalesces multiple render kickoffs into one poll. Set while
     /// `trackRenderCompletion()` has an asyncAfter chain in flight.
     @ObservationIgnored private var renderPollInFlight: Bool = false
@@ -1077,6 +1163,23 @@ class SequencerViewModel {
     /// True when available memory is below the low-memory threshold.
     /// Drives the low-memory banner in the UI.
     var memoryWarning = false
+    /// Low memory, or the app going to the background, hit a full render.
+    /// Cleared if that render finishes anyway.
+    @ObservationIgnored private var renderInterrupted = false
+    /// The interruption was low memory, which counts toward `maxRenderRestarts`;
+    /// going to the background doesn't.
+    @ObservationIgnored private var interruptedByMemory = false
+    /// A memory warning arrived during the current full render. It only counts
+    /// as an interruption if the render then ends aborted.
+    @ObservationIgnored private var memoryHitRender = false
+    /// Restarts gave up; a waiting fseq is kept for the user's Render All.
+    @ObservationIgnored private var renderGaveUp = false
+    /// Memory restarts since a full render last finished, so a show that
+    /// doesn't fit isn't retried forever.
+    @ObservationIgnored private var renderRestarts = 0
+    private static let maxRenderRestarts = 3
+    private static let renderGaveUpMessage =
+        "The render keeps being interrupted, most likely by low memory, so some props may stay dark. Close other apps, then tap Render All."
 
     /// Non-nil when the most recent save skipped the fseq companion
     /// because the in-flight render had been aborted (typically by
@@ -1084,8 +1187,16 @@ class SequencerViewModel {
     /// `HandleMemoryWarning`). Drives a tap-to-dismiss banner the
     /// user can clear once they re-render and re-save.
     var warningBannerMessage: String?
+
+    /// Names an .xmodel import had to change (characters a name
+    /// can't have). Shown as a tap-to-dismiss banner in the Layout
+    /// Editor window, which doesn't show `warningBannerMessage`.
+    var layoutImportNotice: String?
     private static let memoryWarningThresholdMB: Int64 = 256
     private static let memoryRecoveredThresholdMB: Int64 = 384  // hysteresis
+    /// Where the fseq goes that a save skipped because the frames were
+    /// incomplete. Written when the full render finishes.
+    @ObservationIgnored private var pendingFseqPath: String?
     private var memoryPressureSource: DispatchSourceMemoryPressure?
     private var memoryPollTimer: Timer?
     private var memoryWarningObserver: NSObjectProtocol?
@@ -1244,8 +1355,10 @@ class SequencerViewModel {
     /// load runs, then we hop back to apply state. The method returns
     /// immediately; observers should watch `isShowFolderLoaded`.
     func loadShowFolder(path: String, mediaFolders: [String]) {
-        if loadInFlight {
-            print("loadShowFolder: deferring concurrent request for \(path) until current load completes")
+        // An open, close or package extract also rebuilds what a load does
+        // (the context's models, the open sequence), so wait for those too.
+        if loadInFlight || openInFlight || isExtractingPackage {
+            print("loadShowFolder: deferring request for \(path) until the current load or open completes")
             pendingLoadRequest = (path, mediaFolders)
             return
         }
@@ -1383,10 +1496,16 @@ class SequencerViewModel {
         if isSequenceLoaded {
             startDirtyPolling()
         }
-        if let pending = pendingLoadRequest {
-            pendingLoadRequest = nil
-            loadShowFolder(path: pending.path, mediaFolders: pending.mediaFolders)
-        }
+        runPendingLoadIfIdle()
+    }
+
+    /// Fire the coalesced `pendingLoadRequest` once no load, open or package
+    /// extract holds the document.
+    private func runPendingLoadIfIdle() {
+        guard !loadInFlight, !openInFlight, !isExtractingPackage,
+              let pending = pendingLoadRequest else { return }
+        pendingLoadRequest = nil
+        loadShowFolder(path: pending.path, mediaFolders: pending.mediaFolders)
     }
 
     /// MainActor-side handler for the stale-bookmark branch: surfaces the
@@ -1401,6 +1520,7 @@ class SequencerViewModel {
         for entry in stale {
             enqueueAccessReprompt(label: entry.label, originalPath: entry.path, pickPath: entry.path)
         }
+        awaitingShowFolderAccess = true
         afterAccessQueueEmpty = { [weak self] in
             guard let self else { return }
             // After the re-grant pass: if the show folder is still not
@@ -1435,6 +1555,7 @@ class SequencerViewModel {
     /// with `.onChange` to react to completion.
     @discardableResult
     func restorePersistedShowFolder() -> Bool {
+        defer { didTryRestore = true }
         guard let path = FolderConfig.showFolder else { return false }
         let mediaFolders = FolderConfig.mediaFolders
         loadShowFolder(path: path, mediaFolders: mediaFolders)
@@ -1456,6 +1577,9 @@ class SequencerViewModel {
             accessRepromptQueue.removeFirst()
             accessReprompt = next
         } else {
+            // Cleared here rather than in the load's callback, which a
+            // sequence-file re-prompt can replace.
+            awaitingShowFolderAccess = false
             let cb = afterAccessQueueEmpty
             afterAccessQueueEmpty = nil
             cb?()
@@ -1493,6 +1617,13 @@ class SequencerViewModel {
 
     // MARK: - Sequence
 
+    enum NewSequenceOutcome {
+        case created
+        /// Another load, open or close holds the document; nothing was written.
+        case busy
+        case failed
+    }
+
     /// Create a fresh sequence on disk and load it as the active
     /// document (E-2). Matches the desktop New wizard's output —
     /// `type` is one of "Media" / "Animation" / "Effect";
@@ -1502,10 +1633,10 @@ class SequencerViewModel {
                       mediaPath: String,
                       durationMS: Int,
                       frameMS: Int,
-                      savePath: String) async -> Bool {
-        if openInFlight {
-            print("newSequence: ignoring concurrent create of \(savePath)")
-            return false
+                      savePath: String) async -> NewSequenceOutcome {
+        if isBusyLoading {
+            print("newSequence: ignoring create of \(savePath) while the document is busy")
+            return .busy
         }
         openInFlight = true
         defer { openInFlight = false }
@@ -1542,7 +1673,7 @@ class SequencerViewModel {
             scheduleBrokenMediaScan()
             RecentSequences.record(path: savePath, forShowFolder: showFolderPath)
         }
-        return ok
+        return ok ? .created : .failed
     }
 
     /// `checkPresence: false` for reopening the sequence that was just
@@ -1559,8 +1690,10 @@ class SequencerViewModel {
         // the 0x8BADF00D main-thread watchdog, so run the pre-check off the
         // main actor and branch back on main. Mirrors performOpenSequence's
         // detach.
+        prepareToOpen(path)
         Task { [weak self] in
             guard let self else { return }
+            defer { self.endPreparing(path) }
             let granted = await Task.detached {
                 XLSequenceDocument.obtainAccess(toPath: path, enforceWritable: false)
             }.value
@@ -1571,7 +1704,9 @@ class SequencerViewModel {
                                             pickPath: parent)
                 self.afterAccessQueueEmpty = { [weak self] in
                     guard let self else { return }
+                    self.prepareToOpen(path)
                     Task {
+                        defer { self.endPreparing(path) }
                         let ok = await Task.detached {
                             XLSequenceDocument.obtainAccess(toPath: path, enforceWritable: false)
                         }.value
@@ -1609,6 +1744,7 @@ class SequencerViewModel {
             return
         }
         openInFlight = true
+        openingPath = path
 
         // The bridge's openSequence closes the current sequence first, on the
         // detached thread below — which destroys the Elements and reallocates
@@ -1626,6 +1762,8 @@ class SequencerViewModel {
         stopAutosaveTimer()
         cancelBackgroundRender()
         isSequenceLoaded = false
+        dropPendingFseq(Self.fseqClosedMessage)
+        resetRenderInterruption()
         setRows([])
 
         // Heavy: full .xsq XML parse + audio decode in the bridge.
@@ -1674,7 +1812,10 @@ class SequencerViewModel {
     }
 
     private func applyOpenResult(opened: Bool, path: String, readOnly: Bool, fseqLoaded: Bool) {
-        defer { openInFlight = false }
+        defer {
+            openInFlight = false
+            openingPath = nil
+        }
         guard opened else { return }
 
         isSequenceLoaded = true
@@ -1803,7 +1944,16 @@ class SequencerViewModel {
     /// access is denied without special entitlements. Pass nil when
     /// the package already lives inside the sandbox.
     func openPackagedSequence(sandboxPath: String, originalURL: URL?) {
-        guard !isExtractingPackage else { return }
+        guard !isExtractingPackage, !openInFlight else {
+            print("openPackagedSequence: ignoring \(sandboxPath) while the document is busy")
+            // An incoming copy made for this open is ours to remove; a
+            // package already in the sandbox (originalURL nil) is not.
+            if originalURL != nil {
+                try? FileManager.default.removeItem(
+                    at: URL(fileURLWithPath: sandboxPath).deletingLastPathComponent())
+            }
+            return
+        }
         isExtractingPackage = true
 
         // Remember the book-ending info so `saveSequence` can copy
@@ -2036,22 +2186,29 @@ class SequencerViewModel {
             let renderOnSave = UserDefaults.standard.object(forKey: "renderOnSave") == nil
                 || UserDefaults.standard.bool(forKey: "renderOnSave")
             if renderOnSave, let fseqPath = FolderConfig.fseqPath(forXsq: path) {
-                if document.wasRenderAborted() {
-                    // The most recent render was aborted before
-                    // completion (almost always memory pressure —
-                    // see iPadRenderContext::HandleMemoryWarning).
-                    // SequenceData is partly stale, so a fseq written
-                    // from it would play back wrong. Skip the fseq
-                    // write; surface a banner so the user knows to
-                    // re-render and re-save once memory recovers.
-                    print("saveSequence: skipping fseq write — render was aborted before completing")
-                    warningBannerMessage =
-                        "FSEQ not written — the render was interrupted (likely low memory). Re-render and save again to regenerate it."
+                if isRendering || renderInterrupted || !document.isRenderDone() {
+                    // The frames are still being filled in. An fseq written now
+                    // would be newer than the .xsq and load dark next time.
+                    print("saveSequence: skipping fseq write — still rendering")
+                    pendingFseqPath = fseqPath
+                    warningBannerMessage = Self.fseqPendingMessage
+                    if !isRendering { trackRenderCompletion() }
+                } else if document.wasRenderAborted() {
+                    // No full render has finished since the sequence was
+                    // opened, its frames were reallocated, or the last
+                    // Render All started: it was cancelled (memory
+                    // pressure, another render, going to the background)
+                    // or never ran. SequenceData is partly blank, so a
+                    // fseq written from it would play back wrong. Skip the
+                    // fseq write; the banner says to Render All and save.
+                    print("saveSequence: skipping fseq write — the full render did not finish")
+                    warningBannerMessage = Self.fseqAbortedMessage
                 } else {
                     _ = XLSequenceDocument.obtainAccess(toPath: fseqPath,
                                                         enforceWritable: true)
                     if !document.writeFseq(toPath: fseqPath) {
                         print("saveSequence: fseq write to \(fseqPath) failed; .xsq save still succeeded.")
+                        warningBannerMessage = Self.fseqWriteFailedMessage
                     } else {
                         // Success path — clear any stale banner from
                         // a prior aborted save.
@@ -2234,7 +2391,11 @@ class SequencerViewModel {
                 // equivalent — skipped while a full render is in flight
                 // so the two don't fight over the same rows.
                 if !self.isRendering {
-                    _ = self.document.renderDependentModels()
+                    // The count leaves out collab renders the sweep started
+                    // (RemoteRendersIdle), so also track any render still running.
+                    if self.document.renderDependentModels() > 0 || !self.document.isRenderDone() {
+                        self.trackRenderCompletion()
+                    }
                 }
             }
         }
@@ -2566,7 +2727,8 @@ class SequencerViewModel {
         // The layout autosave timer writes this device's layout autosave
         // from in-memory state; letting it fire across the restore
         // would leave a "recover unsaved changes" offer holding the
-        // pre-restore layout. Stop it, and drop any existing autosave.
+        // pre-restore layout. Stop it; the autosaves already on disk are
+        // retired after the copy.
         stopAutosaveTimer()
         let runPath = run.path
 
@@ -2586,18 +2748,18 @@ class SequencerViewModel {
             return ["Restore cancelled: the pre-restore safety backup did not complete."] + safetyErrors
         }
 
-        let errors = await Task.detached { () -> [String] in
+        let result = await Task.detached { () -> (errors: [String], restored: [String]) in
             ShowFolderBackup.restore(files: files, fromRun: runPath, toShowFolder: show)
         }.value
-        // The restored show file is now the newest state on disk; any
-        // layout autosave predates it and must not be offered.
-        document.discardLayoutAutosave()
+        // An autosave made before the restore must not be offered over
+        // the files it just put back.
+        document.retireAutosaves(ofRestoredFiles: result.restored)
         pendingLayoutAutosave = nil
         startAutosaveTimer()
         // Reload so OutputManager/ModelManager/presets pick up the
         // restored files (desktop's SetDir(showDirectory, true)).
         loadShowFolder(path: show, mediaFolders: mediaFolderPaths)
-        return errors
+        return result.errors
     }
 
     /// Discard all in-memory edits and reload the sequence from the
@@ -2634,8 +2796,23 @@ class SequencerViewModel {
             isOutputting = false
         }
         guard isSequenceLoaded else { return }
+        if isRendering, renderPollTimer != nil, renderSetupToken?.isPending != true, document.isRenderDone() {
+            // It finished since the poll last looked: keep the result.
+            renderPollTimer?.invalidate()
+            finishFullRender(aborted: document.wasRenderAborted())
+        }
+        if isRendering && (renderSetupToken?.isPending == true || !document.isRenderDone()) {
+            renderInterrupted = true
+        }
         cancelBackgroundRender()
-        _ = document.abortRenderAndWait(3.0)
+        if !document.abortRenderAndWait(3.0) {
+            // Still unwinding: keep the dirty poll's renders off its rows
+            // until it has.
+            isRendering = true
+            pollFullRender()
+        }
+        renderedBackgroundsRevision &+= 1
+        if !renderInterrupted { dropPendingFseq(Self.fseqBackgroundMessage) }
     }
 
     /// Called on `.inactive` (multitasking switcher, incoming call,
@@ -2659,9 +2836,14 @@ class SequencerViewModel {
             return
         }
         openInFlight = true
-        defer { openInFlight = false }
+        isClosingSequence = true
+        defer {
+            openInFlight = false
+            isClosingSequence = false
+        }
 
         // The document a session edits is going away.
+        automationSequenceClosed()
         if collab.inSession {
             if collab.role == .host { endCollabSession() } else { leaveCollabSession() }
         }
@@ -2700,6 +2882,8 @@ class SequencerViewModel {
         // SequencerView out for SequencePickerView, so nothing in the view tree
         // can reach the document while it is being torn down.
         isSequenceLoaded = false
+        dropPendingFseq(Self.fseqClosedMessage)
+        resetRenderInterruption()
         isDirty = false
         isRenderDone = false
         isRendering = false
@@ -2782,6 +2966,7 @@ class SequencerViewModel {
         source.setEventHandler { [weak self, weak source] in
             guard let self, let source else { return }
             let event = source.data
+            if self.isRendering { self.memoryHitRender = true }
             if event.contains(.critical) {
                 self.document.handleMemoryCritical()
             } else if event.contains(.warning) {
@@ -2806,6 +2991,7 @@ class SequencerViewModel {
         ) { [weak self] _ in
             // queue: .main pins the observer block to the main thread.
             MainActor.assumeIsolated {
+                if self?.isRendering == true { self?.memoryHitRender = true }
                 self?.document.handleMemoryWarning()
                 NotificationCenter.default.post(
                     name: NSNotification.Name("XLMemoryWarning"), object: nil)
@@ -2825,6 +3011,7 @@ class SequencerViewModel {
                 } else if mb < Self.memoryWarningThresholdMB {
                     self.memoryWarning = true
                 }
+                self.resumeInterruptedRender()
             }
         }
     }
@@ -2832,6 +3019,17 @@ class SequencerViewModel {
     /// Keeps `isLayoutLocked` in step with the document. Call once at app startup.
     func startLayoutLockMonitoring() {
         refreshLayoutLock()
+        if sequenceSettingsObserver == nil {
+            sequenceSettingsObserver = NotificationCenter.default.addObserver(
+                forName: .XLSequenceSettingsChanged,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.sequenceSettingsChangedByCommand()
+                }
+            }
+        }
         guard layoutLockObserver == nil else { return }
         layoutLockObserver = NotificationCenter.default.addObserver(
             forName: .XLLayoutLockChanged,
@@ -2842,6 +3040,20 @@ class SequencerViewModel {
                 self?.refreshLayoutLock()
             }
         }
+    }
+
+    /// A command (automation, undo/redo, a collaborator) changed the
+    /// duration or the alternate audio tracks; a splice also moves tags and
+    /// song-structure regions.
+    func sequenceSettingsChangedByCommand() {
+        guard isSequenceLoaded else { return }
+        sequenceDurationMS = Int(document.sequenceDurationMS())
+        refreshTimelineExtent()
+        hasAudio = document.hasAudio()
+        reloadAltTracks()
+        reloadTagPositions()
+        reloadSongStructure()
+        loadWaveform(startMS: 0, endMS: sequenceDurationMS)
     }
 
     func refreshLayoutLock() {
@@ -3705,62 +3917,175 @@ class SequencerViewModel {
         document.purgeDownloadCache()
     }
 
-    func startBackgroundRender() {
-        guard isSequenceLoaded else { return }
+    private static let fseqPendingMessage =
+        "The sequence is saved. Its FSEQ is written when the render finishes."
+    private static let fseqInterruptedMessage =
+        "The sequence is saved, but the render was interrupted. It starts again when memory allows, or tap Render All. The FSEQ is written when it finishes."
+    private static let fseqAbortedMessage =
+        "FSEQ not written — the full render didn't finish. Render All and save again to write it."
+    private static let fseqSkippedMessage =
+        "FSEQ not written — the render couldn't start. Render All and save again to write it."
+    private static let fseqWriteFailedMessage =
+        "The sequence is saved, but its FSEQ couldn't be written. Check that the FSEQ folder is still available, then save again."
 
-        // Already rendering → abort cleanly before spinning up a
-        // fresh worker. Skipping this would reallocate `SequenceData.
-        // _frames` via `SequenceData::init()` while the current
-        // render's worker threads are still dereferencing it via
-        // `operator[](frame)`, which libc++ catches as an OOB access
-        // assertion. Abort runs off-main so the UI stays responsive
-        // (spinner keeps spinning) while we wait for workers to
-        // unwind; once they're done we chain into the fresh render.
-        if isRendering {
-            cancelBackgroundRender()
-            let doc = document
-            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                _ = doc.abortRenderAndWait(3.0)
-                DispatchQueue.main.async {
-                    guard let self else { return }
-                    self.beginFreshRender()
-                }
+    private static let fseqClosedMessage =
+        "The sequence is saved. Its FSEQ was not written because the sequence was closed before the render finished."
+    private static let fseqBackgroundMessage =
+        "FSEQ not written — the render stopped when xLights went to the background. Render All and save again to write it."
+
+    private func dropPendingFseq(_ message: String) {
+        guard pendingFseqPath != nil else { return }
+        pendingFseqPath = nil
+        warningBannerMessage = message
+    }
+
+    /// Write the fseq a save had to skip, now that the render is complete.
+    private func writePendingFseq() {
+        guard let fseqPath = pendingFseqPath else { return }
+        if renderInterrupted || renderGaveUp {
+            // The render that starts again (or the user's Render All) writes
+            // it. Only the save's own banner is replaced, so a dismissed one
+            // doesn't come back on every edit.
+            if renderInterrupted && warningBannerMessage == Self.fseqPendingMessage {
+                warningBannerMessage = Self.fseqInterruptedMessage
             }
             return
         }
+        pendingFseqPath = nil
+        if document.wasRenderAborted() {
+            warningBannerMessage = Self.fseqAbortedMessage
+            return
+        }
+        if warningBannerMessage == Self.fseqPendingMessage
+            || warningBannerMessage == Self.fseqInterruptedMessage { warningBannerMessage = nil }
+        // With edits since that save the frames no longer match the .xsq; the
+        // next save writes it.
+        guard isSequenceLoaded, !document.isSequenceDirty(),
+              FolderConfig.fseqPath(forXsq: document.currentSequencePath()) == fseqPath else { return }
+        _ = XLSequenceDocument.obtainAccess(toPath: fseqPath, enforceWritable: true)
+        if !document.writeFseq(toPath: fseqPath) {
+            print("writePendingFseq: fseq write to \(fseqPath) failed")
+            warningBannerMessage = Self.fseqWriteFailedMessage
+        }
+    }
 
+    /// Render again from the start after an interruption. Waits while the frames
+    /// are in use, since a full render blanks them first.
+    private func resumeInterruptedRender() {
+        guard renderInterrupted, isSequenceLoaded, !isRendering, !memoryWarning,
+              !renderSuspended, !isBusyLoading, !layoutEditorOpen,
+              !isPlaying, !isScrubbing, !isOutputting, !document.isExportInProgress(),
+              UIApplication.shared.applicationState == .active else { return }
+        if interruptedByMemory {
+            guard renderRestarts < Self.maxRenderRestarts else {
+                // A waiting fseq stays queued for that Render All.
+                renderInterrupted = false
+                interruptedByMemory = false
+                renderGaveUp = true
+                warningBannerMessage = Self.renderGaveUpMessage
+                return
+            }
+            renderRestarts += 1
+        }
         beginFreshRender()
+    }
+
+    /// The document changed (opened, closed, replaced): an interruption of the
+    /// previous one's render says nothing about this one.
+    func resetRenderInterruption() {
+        renderInterrupted = false
+        interruptedByMemory = false
+        memoryHitRender = false
+        renderGaveUp = false
+        renderRestarts = 0
+    }
+
+    func startBackgroundRender() {
+        guard isSequenceLoaded else { return }
+        renderRestarts = 0
+        // A setup that hasn't started yet will see everything this request
+        // would, so let it stand rather than queue a second full setup.
+        if let token = renderSetupToken, token.isQueued { return }
+        // Already rendering → RenderAll aborts the running pass and waits for
+        // its workers before it reallocates anything (on the setup queue, so
+        // the spinner keeps spinning meanwhile). The per-model progress sheet
+        // has to come down first: its timer walks the jobs that abort destroys.
+        if isRendering { showingRenderProgress = false }
+        beginFreshRender()
+    }
+
+    /// Render All from the toolbar, a menu or the command palette. While the
+    /// last one is still being set up a repeat would only queue another full
+    /// setup behind it, so it's ignored.
+    func requestRenderAll() {
+        if let token = renderSetupToken, token.isPending { return }
+        startBackgroundRender()
     }
 
     private func beginFreshRender() {
         isRendering = true
         isRenderDone = false
         renderProgress = 0
+        let wasInterrupted = renderInterrupted
+        let wasByMemory = interruptedByMemory
+        renderInterrupted = false
+        interruptedByMemory = false
+        memoryHitRender = false
+        renderGaveUp = false
+        renderPollTimer?.invalidate()
+        renderPollTimer = nil
+        renderSetupToken?.cancel()
+        let token = RenderSetupToken()
+        renderSetupToken = token
         let doc = document
-        let thread = Thread { [weak self] in
-            if doc.renderAll() { return }
-            // No pass was registered (models being rebuilt, previous render
-            // still draining, or no valid sequence data). `isRenderDone()`
-            // reads true immediately, so the poll below would flip the UI to
-            // "rendered" with nothing rendered — clear the state instead.
-            print("SequencerViewModel: render pass skipped; nothing was rendered")
+        Self.renderSetupQueue.async { [weak self] in
+            // Replaced or cancelled while it waited: whoever did that owns the
+            // render state now.
+            guard token.begin() else { return }
+            let started = doc.renderAll()
+            if token.finish() {
+                // Cancelled while it was being set up. The canceller's abort
+                // can have run before this pass existed, so stop it here.
+                if started { _ = doc.abortRenderAndWait(3.0) }
+                return
+            }
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
-                    guard let self else { return }
-                    self.renderPollTimer?.invalidate()
-                    self.renderPollTimer = nil
+                    guard let self, self.renderSetupToken === token else { return }
+                    if started {
+                        // Until the pass is registered `isRenderDone()` reads
+                        // true, so only start polling now. Setup can take
+                        // seconds on a large show.
+                        self.pollFullRender()
+                        return
+                    }
+                    // No pass was registered (models being rebuilt, previous
+                    // render still draining, or no valid sequence data).
+                    // `isRenderDone()` reads true immediately, so polling would
+                    // flip the UI to "rendered" with nothing rendered — clear
+                    // the state instead.
+                    print("SequencerViewModel: render pass skipped; nothing was rendered")
                     self.isRendering = false
                     self.isRenderDone = false
                     self.renderProgress = 0
+                    if (wasInterrupted || self.renderInterrupted || self.memoryHitRender) && self.isSequenceLoaded {
+                        self.renderInterrupted = true
+                        self.interruptedByMemory = self.interruptedByMemory || wasByMemory || self.memoryHitRender
+                        self.memoryHitRender = false
+                    } else {
+                        self.dropPendingFseq(Self.fseqSkippedMessage)
+                    }
                 }
             }
         }
-        thread.qualityOfService = .userInitiated
-        thread.start()
+    }
 
-        // Poll for completion + progress fraction
+    /// Poll for completion + progress fraction
+    private func pollFullRender() {
+        let doc = document
         renderPollTimer?.invalidate()
-        renderPollTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] timer in
+        var polls = 0
+        let timer = Timer(timeInterval: 0.25, repeats: true) { [weak self] timer in
             // Timer isn't Sendable, so we can't reference `timer` from
             // inside the assumeIsolated body — invalidate it out here
             // before crossing into main-actor land.
@@ -3768,25 +4093,63 @@ class SequencerViewModel {
             let fraction = Double(doc.renderProgressFraction())
             if done { timer.invalidate() }
             MainActor.assumeIsolated {
+                guard let self else { return }
                 if done {
-                    self?.renderPollTimer = nil
-                    self?.isRendering = false
-                    self?.isRenderDone = true
-                    self?.renderProgress = 1
+                    // A memory warning (or a cancel whose abort timed out)
+                    // stops the pass early; that isn't a finished render.
+                    let aborted = doc.wasRenderAborted()
+                    self.finishFullRender(aborted: aborted)
                     // Desktop "Bell on Render Completion" pref (default OFF).
-                    if UserDefaults.standard.bool(forKey: "bellOnRenderComplete") {
+                    if !aborted && UserDefaults.standard.bool(forKey: "bellOnRenderComplete") {
                         AudioServicesPlaySystemSound(1057)
                     }
                 } else {
-                    self?.renderProgress = fraction
+                    self.renderProgress = fraction
+                    polls += 1
+                    if polls % 4 == 0 { self.renderingPreviewRevision &+= 1 }
                 }
             }
         }
+        // .common, so progress and the previews keep updating while the grid
+        // is being scrolled or pinched (a scheduledTimer pauses in .tracking).
+        RunLoop.main.add(timer, forMode: .common)
+        renderPollTimer = timer
     }
 
+    /// The full render's pass is done: take its result.
+    private func finishFullRender(aborted: Bool) {
+        renderPollTimer = nil
+        isRendering = false
+        renderedBackgroundsRevision &+= 1
+        isRenderDone = !aborted
+        if aborted {
+            // Low memory stopped it: start again once memory recovers.
+            if memoryHitRender && isSequenceLoaded {
+                renderInterrupted = true
+                interruptedByMemory = true
+            }
+        } else {
+            renderInterrupted = false
+            interruptedByMemory = false
+            renderRestarts = 0
+            if warningBannerMessage == Self.renderGaveUpMessage {
+                warningBannerMessage = nil
+            }
+        }
+        memoryHitRender = false
+        renderProgress = aborted ? 0 : 1
+        writePendingFseq()
+    }
+
+    /// Stop following the full render and drop its state. The caller aborts
+    /// the render itself (or closes the sequence, which does).
     private func cancelBackgroundRender() {
+        renderSetupToken?.cancel()
+        renderSetupToken = nil
         renderPollTimer?.invalidate()
         renderPollTimer = nil
+        isRendering = false
+        renderProgress = 0
         // The per-model progress sheet polls the batch list on its own
         // 0.25s main-loop timer. Anything that goes on to abort/drain
         // the batch has to take the sheet down first, or that timer
@@ -3819,6 +4182,7 @@ class SequencerViewModel {
             if self.document.isRenderDone() {
                 self.renderPollInFlight = false
                 self.renderedBackgroundsRevision &+= 1
+                if !self.isRendering { self.writePendingFseq() }
             } else {
                 self.scheduleRenderPoll()
             }
@@ -3907,6 +4271,8 @@ class SequencerViewModel {
         cancelBackgroundRender()
         clearSelection()
         isSequenceLoaded = false
+        dropPendingFseq(Self.fseqClosedMessage)
+        resetRenderInterruption()
         setRows([])
     }
 
@@ -4327,6 +4693,11 @@ class SequencerViewModel {
             return document.faces(forRow: row, at: idx)
         case "modelNodeNames":
             return document.modelNodeNames(forRow: row, at: idx)
+        case "goboSlots1", "goboSlots2":
+            // the Moving Head Beam tab's gobo choice: slot names of that wheel
+            return document.goboSlotNames(forRow: row, wheel: source == "goboSlots1" ? 0 : 1)
+        case "prismSlots":
+            return document.prismSlotNames(forRow: row)
         case "effect":
             return document.effectSettingOptions(forRow: row,
                                                   at: idx,
@@ -4454,6 +4825,27 @@ class SequencerViewModel {
             _ = document.syncMovingHeadShutter(forRow: Int32(rowIndex),
                                                 atIndex: Int32(effectIndex))
         }
+        if Self.isMovingHeadBeamKey(key) {
+            _ = document.syncMovingHeadBeam(forRow: Int32(rowIndex),
+                                             atIndex: Int32(effectIndex))
+        }
+    }
+
+    /// Beam-tab keys: each feature's enable checkbox, slider and value curve.
+    private static func isMovingHeadBeamKey(_ key: String) -> Bool {
+        for slot in ["Gobo1", "Gobo2", "Prism"]
+            where key == "E_CHECKBOX_MH\(slot)Enable" || key == "E_TEXTCTRL_MH\(slot)" {
+            return true
+        }
+        for name in ["Zoom", "Iris", "Focus", "Frost", "Strobe",
+                     "Gobo1Rotate", "Gobo1Shake", "Gobo2Rotate", "Gobo2Shake",
+                     "PrismRotate", "ColorScroll"] {
+            if key == "E_CHECKBOX_MH\(name)Enable" || key == "E_SLIDER_MH\(name)"
+                || key == "E_VALUECURVE_MH\(name)" {
+                return true
+            }
+        }
+        return false
     }
 
     /// Snapshot the eight `MH<n>_Settings` strings and register an undo
@@ -4632,6 +5024,15 @@ class SequencerViewModel {
     /// all like this"). Keys apply through the same
     /// `bulkKeyAppliesTo` filter so E_ keys don't leak across effect
     /// types. One compound undo step.
+    /// Mutually exclusive source keys (each listed both ways): the desktop panels and
+    /// the custom source rows store only one of each pair.
+    static let exclusiveSourceKeyPairs: [(String, String)] = [
+        ("E_CHOICE_State_State", "E_CHOICE_State_TimingTrack"),
+        ("E_CHOICE_State_TimingTrack", "E_CHOICE_State_State"),
+        ("E_CHOICE_Faces_Phoneme", "E_CHOICE_Faces_TimingTrack"),
+        ("E_CHOICE_Faces_TimingTrack", "E_CHOICE_Faces_Phoneme"),
+    ]
+
     func updateAllLikeAnchor() {
         guard let anchor = selectedEffect,
               selectedEffects.count > 1 else { return }
@@ -4675,6 +5076,25 @@ class SequencerViewModel {
                     prevValues.append(Prev(rowIndex: sel.rowIndex,
                                             effectIndex: sel.effectIndex,
                                             key: key, value: prev))
+                    anyChange = true
+                }
+            }
+            // State / Faces store exactly one of a pair of source keys. Copying the
+            // anchor's key onto a target in the other mode would leave both, and the
+            // non-timing key wins at render time while the panel shows the timing one.
+            for (key, partner) in Self.exclusiveSourceKeyPairs {
+                guard let anchorValue = settings[key], !anchorValue.isEmpty,
+                      (settings[partner] ?? "").isEmpty,
+                      bulkKeyAppliesTo(partner, target: sel, anchorName: anchor.name) else { continue }
+                let prev = document.effectSettingValue(forKey: partner,
+                                                        inRow: Int32(sel.rowIndex),
+                                                        at: Int32(sel.effectIndex))
+                if document.removeEffectSetting(forKey: partner,
+                                                 inRow: Int32(sel.rowIndex),
+                                                 at: Int32(sel.effectIndex)) {
+                    prevValues.append(Prev(rowIndex: sel.rowIndex,
+                                            effectIndex: sel.effectIndex,
+                                            key: partner, value: prev))
                     anyChange = true
                 }
             }
@@ -4773,13 +5193,22 @@ class SequencerViewModel {
                                                     inRow: Int32(r),
                                                     at: Int32(i))
             if curr == v { continue }
-            if document.setEffectSettingValue(v, forKey: k,
-                                               inRow: Int32(r), at: Int32(i)) {
+            // Redo of a source-key removal: remove again rather than storing "k=".
+            let isExclusiveRemoval = v.isEmpty && Self.exclusiveSourceKeyPairs.contains { $0.0 == k }
+            let applied = isExclusiveRemoval
+                ? document.removeEffectSetting(forKey: k, inRow: Int32(r), at: Int32(i))
+                : document.setEffectSettingValue(v, forKey: k,
+                                                 inRow: Int32(r), at: Int32(i))
+            if applied {
                 forwardValues.append(Curr(rowIndex: r, effectIndex: i,
                                            key: k, value: curr))
                 if selectedEffect?.rowIndex == r
                     && selectedEffect?.effectIndex == i {
-                    selectedEffectSettings[k] = v
+                    if isExclusiveRemoval {
+                        selectedEffectSettings.removeValue(forKey: k)
+                    } else {
+                        selectedEffectSettings[k] = v
+                    }
                 }
                 renderEffectAndTrack(rowIndex: r, effectIndex: i)
             }
@@ -7530,10 +7959,23 @@ class SequencerViewModel {
         for row in rows {
             let rowName = (document.rowModelName(at: Int32(row.id)) as String?) ?? ""
             if rowName != base { continue }
-            for e in row.effects {
-                let key = "\(e.startTimeMS)-\(e.endTimeMS)"
-                if ranges.insert(key).inserted {
-                    pairs.append((start: e.startTimeMS, end: e.endTimeMS))
+            for (idx, e) in row.effects.enumerated() {
+                // An SFX effect gives a mark for each of its cues.
+                let cues = document.timingCues(forRow: Int32(row.id), at: Int32(idx)).map { $0.intValue }
+                var spans: [(start: Int, end: Int)] = []
+                var c = 0
+                while c + 1 < cues.count {
+                    spans.append((start: cues[c], end: cues[c + 1]))
+                    c += 2
+                }
+                if spans.isEmpty {
+                    spans.append((start: e.startTimeMS, end: e.endTimeMS))
+                }
+                for s in spans {
+                    let key = "\(s.start)-\(s.end)"
+                    if ranges.insert(key).inserted {
+                        pairs.append(s)
+                    }
                 }
             }
         }

@@ -1226,11 +1226,11 @@ void ModelGroup::GetBufferSize(const std::string &tp, const std::string &camera,
     } else if (type == HORIZ_SCALED) {
         BufferHt = maxHi;
         BufferWi = maxWid * models;
-        LimitScaledStackSize(BufferWi, BufferHt, (int)modelNames.size(), true);
+        LimitScaledStackSize(BufferWi, BufferHt, models, true);
     } else if (type == VERT_SCALED) {
         BufferHt = maxHi * models;
         BufferWi = maxWid;
-        LimitScaledStackSize(BufferWi, BufferHt, (int)modelNames.size(), false);
+        LimitScaledStackSize(BufferWi, BufferHt, models, false);
     } else if (type == SINGLELINE_AS_PIXEL) {
         BufferHt = 1;
         BufferWi = models;
@@ -1255,6 +1255,17 @@ void ModelGroup::GetBufferSize(const std::string &tp, const std::string &camera,
 
     if (BufferWi == 0) BufferWi = 1;
     if (BufferHt == 0) BufferHt = 1;
+}
+
+int ModelGroup::CountActiveMembers() const {
+    int count = 0;
+    for (const auto& it : modelNames) {
+        Model* m = modelManager[it];
+        if (m != nullptr && m->IsActive()) {
+            ++count;
+        }
+    }
+    return count;
 }
 
 static inline void SetCoords(NodeBaseClass::CoordStruct &it2, int x, int y, int maxX, int maxY, int scale) {
@@ -1342,6 +1353,41 @@ void ModelGroup::InitRenderBufferNodes(const std::string& tp,
     BufferWi = 0;
     BufferHt = 0;
 
+    if (type == SFX_CHANNELS_BUFFER_STYLE) {
+        // The nodes in the order every other style makes them, so the layers
+        // line up. A member with heads gives its raw channels. A member group
+        // comes back through here, so a group inside itself is walked once.
+        BufferHt = 1;
+        static thread_local std::set<const ModelGroup*> walking;
+        if (!walking.insert(this).second) {
+            BufferWi = 1;
+            return;
+        }
+        struct Leave {
+            const ModelGroup* g;
+            ~Leave() { walking.erase(g); }
+        } leave{ this };
+        for (const auto& it : modelNames) {
+            Model* m = modelManager[it];
+            if (m == nullptr || !m->IsActive()) {
+                continue;
+            }
+            const int start = (int)Nodes.size();
+            int x = 0;
+            int y = 0;
+            const bool raw = m->GetSfxHeadCount() > 0 || m->GetDisplayAs() == DisplayAsType::ModelGroup;
+            m->InitGroupMemberNodes(raw ? type : "Single Line", "2D", "None", Nodes, x, y, stagger);
+            for (int n = start; n < (int)Nodes.size(); ++n) {
+                for (auto& c : Nodes[n]->Coords) {
+                    c.bufX += BufferWi;
+                    c.bufY = 0;
+                }
+            }
+            BufferWi += std::max(x, 1);
+        }
+        BufferWi = std::max(BufferWi, 1);
+        return;
+    }
     if (type == HORIZ_PER_MODEL) {
         for (const auto& it : modelNames) {
             Model* m = modelManager[it];
@@ -1446,7 +1492,7 @@ void ModelGroup::InitRenderBufferNodes(const std::string& tp,
         ApplyTransform(transform, Nodes, BufferWi, BufferHt);
     } else if (type == HORIZ_SCALED) {
         int modelX = 0;
-        int numOfModels = modelNames.size();
+        int numOfModels = CountActiveMembers();
         if (numOfModels == 0) {
             BufferWi = 1;
             BufferHt = 1;
@@ -1473,7 +1519,7 @@ void ModelGroup::InitRenderBufferNodes(const std::string& tp,
         ApplyTransform(transform, Nodes, BufferWi, BufferHt);
     } else if (type == VERT_SCALED) {
         int modelY = 0;
-        int numOfModels = modelNames.size();
+        int numOfModels = CountActiveMembers();
 
         if (numOfModels == 0) {
             BufferWi = 1;

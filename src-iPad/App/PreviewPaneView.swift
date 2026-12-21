@@ -360,6 +360,11 @@ struct PreviewPaneView: UIViewRepresentable {
             }
         }
 
+        // Read so the pane is also redrawn, at a still playhead, when a render
+        // ends and while a full one fills in the frames.
+        _ = viewModel.renderedBackgroundsRevision
+        _ = viewModel.renderingPreviewRevision
+
         // The display link drives per-frame redraws. Keep it running not
         // just during full playback but also while the selection-scoped
         // scrub loop is advancing `playPositionMS` — otherwise the
@@ -1531,6 +1536,7 @@ struct PreviewPaneView: UIViewRepresentable {
                 }
                 if let names = importedNames,
                    let primary = names.first {
+                    viewModel.layoutImportNotice = bridge.lastImportNameChangesMessage
                     viewModel.layoutPendingImportPath = nil
                     viewModel.layoutPendingImportTargetGroup = nil
                     viewModel.layoutPendingImportGdtfMode = nil

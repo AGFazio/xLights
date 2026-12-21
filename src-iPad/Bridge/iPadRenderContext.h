@@ -24,6 +24,7 @@
 #include "render/RenderCache.h"
 #include "render/IRenderProgressSink.h"
 #include "render/ViewpointMgr.h"
+#include "collab/CollabLayout.h"
 #include "utils/LayoutDirt.h"
 #include "utils/LayoutObjectId.h"
 #include "utils/ShowAutosave.h"
@@ -203,6 +204,15 @@ public:
     void OnLayoutLockChanged() override {
         if (_layoutLockChanged) _layoutLockChanged();
     }
+    // Set by XLSequenceDocument to tell the SwiftUI layer a command changed
+    // the duration or the alternate audio tracks (apply, undo, redo, a
+    // collaborator); runs on the thread that applied it.
+    std::function<void()> _sequenceSettingsChanged;
+    void OnSequenceSettingsChanged(bool duration, bool altTracks) override {
+        xLightsShowContext::OnSequenceSettingsChanged(duration, altTracks);
+        if (altTracks && GetWaveformTrackIndex() >= GetAltTrackCount()) SetWaveformTrackIndex(-1);
+        if (_sequenceSettingsChanged) _sequenceSettingsChanged();
+    }
     // Opt-in app preference (default OFF = full-definition render). See the
     // .cpp — reads the `render.lowDefinition` UserDefaults key the SwiftUI
     // toggle writes. Defaulting off matches desktop and keeps final FSEQ output
@@ -264,11 +274,13 @@ public:
         return true;
     }
 
-    // True when the most recent render had at least one job aborted
-    // (via SignalAbort — typically from HandleMemoryWarning or an
-    // explicit AbortRender). Counter resets at every Render() start
-    // (`_abortedRenderJobs = 0` in RenderEngine::Render).
+    // True when the frames may be partly blank: no full render has finished
+    // (and no fseq was loaded) since the sequence was opened, its frames were
+    // reallocated, or the last RenderAll started — or the most recent render
+    // had a job aborted (via SignalAbort; that counter resets at every
+    // Render() start).
     bool WasRenderAborted() const;
+    void OnSequenceDataReinitialized() override { _fullRenderIncomplete = true; }
 
     // Coarse fraction (0..1) of the in-flight Render() call's frame work
     // that has completed. Walks every active RenderProgressInfo's per-row
@@ -608,8 +620,9 @@ public:
     std::string SaveLayoutAutosaveAsCopy();
     // Keeps the checked autosave but stops offering it.
     void DeclineLayoutAutosave();
-    // Removes this install's layout autosave.
-    void DiscardLayoutAutosave();
+    // Restore Backup replaced these files: their earlier autosaves are no
+    // longer offered (ShowAutosave::RetireAutosavesOf).
+    void RetireAutosavesOf(const std::vector<std::string>& restoredFiles);
 
     // Merging with what someone else saved (the files LayoutFilesChangedOnDisk()
     // names, or the effect presets). This session's side of the layout is the
@@ -705,6 +718,7 @@ public:
     void NoteLayoutEdit();
     // A touch gesture that moves or resizes layout objects is under way.
     void SetLayoutGestureActive(bool active) { _layoutGestureActive = active; }
+    bool IsLayoutGestureActive() const { return _layoutGestureActive; }
     // Layout objects (by name) someone else in the session has open in a
     // modal editor: read-only here until they close it.
     void SetCollabReadOnlyObjects(std::set<std::string> names) { _collabReadOnly = std::move(names); }
@@ -821,6 +835,9 @@ public:
         ModelPosition,
         ViewObject,
         ViewObjectHeightmap,
+        // The whole layout files (an automation layout edit), restored
+        // through ApplyLiveLayout.
+        LayoutFiles,
     };
     struct LayoutUndoEntry {
         UndoTarget target = UndoTarget::Model;
@@ -835,6 +852,13 @@ public:
         std::string controllerName;     // Model only.
         // Heightmap snapshot — comma-delimited point data string.
         std::string pointData;
+        // LayoutFiles: the layout before and after the step.
+        std::string rgbEffects;
+        std::string networks;
+        std::string afterRgbEffects;
+        std::string afterNetworks;
+        // The networks file is the same before and after; kept once in `networks`.
+        bool sharedNetworks = false;
     };
     using LayoutUndoStep = std::vector<LayoutUndoEntry>;
     void PushLayoutUndoSnapshotForModel(const std::string& modelName);
@@ -850,7 +874,11 @@ public:
     // J-17 — capture a terrain VO's heightmap data. Called once
     // per edit-tap so undo rolls back individual brushes.
     void PushTerrainHeightmapUndoSnapshot(const std::string& terrainName);
+    // One step that takes back an automation layout change, keeping later edits.
+    void PushLayoutFilesUndo(const Collab::LayoutFiles& before, const Collab::LayoutFiles& after);
     bool UndoLastLayoutChange();
+    // Why the last UndoLastLayoutChange did not apply ("" when it did or had no reason to give).
+    const std::string& LayoutUndoMessage() const { return _layoutUndoMessage; }
     bool CanUndoLayoutChange() const { return !_layoutUndoStack.empty(); }
     size_t LayoutUndoDepth() const { return _layoutUndoStack.size(); }
 
@@ -894,6 +922,11 @@ private:
     // resolve names out of the ModelManager being cleared. Take it through
     // ModelMutationScope to mutate, and via try_lock in every render kickoff.
     std::timed_mutex _modelMutationGate;
+    // No full render has finished, and no fseq was loaded, since the sequence was
+    // opened, its frames were reallocated, or the last full render started:
+    // frames may be blank. The engine's
+    // aborted job count can't tell, as any later Render() resets it.
+    std::atomic<bool> _fullRenderIncomplete{ false };
     // Edit renders that lost the _modelMutationGate try_lock. Dropping one lost
     // the edit's render outright: nothing marks the element dirty on that path,
     // so SequenceElements::modelsToRender never sees it and the 0.5s
@@ -958,7 +991,10 @@ private:
 
     // J-2 — undo stack for layout edits. Bounded to 100 steps.
     std::deque<LayoutUndoStep> _layoutUndoStack;
+    std::string _layoutUndoMessage;
+    bool _layoutUndoNeverApplies = false;
     static constexpr size_t kLayoutUndoMaxDepth = 100;
+    static constexpr size_t kLayoutUndoMaxFileBytes = 64u * 1024 * 1024;
     bool CaptureModelUndoEntry(const std::string& modelName, LayoutUndoEntry& e) const;
     bool ApplyLayoutUndoEntry(const LayoutUndoEntry& e);
     void PushLayoutUndoStep(LayoutUndoStep&& step);
