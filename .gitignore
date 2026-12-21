@@ -87,3 +87,8 @@ include/onnxruntime/
 # committed (ci_scripts/fetch_onnxruntime_linux.sh).
 lib/linux/libonnxruntime.so*
 lib/linux/.onnxruntime_version
+
+# Embedded Python runtime — fetched from python.org, not committed
+# (ci_scripts/fetch_dependencies.ps1). python3XY.dll is already covered by
+# bin64/*.dll above.
+/bin64/python/
